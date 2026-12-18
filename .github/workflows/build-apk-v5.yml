@@ -1,0 +1,128 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+      - name: Organize project files
+        run: |
+          mkdir -p lib/services lib/widgets
+          [ -f main.dart ] && mv main.dart lib/main.dart || true
+          [ -f global_location_service.dart ] && mv global_location_service.dart lib/services/global_location_service.dart || true
+          [ -f live_ticker_bar.dart ] && mv live_ticker_bar.dart lib/widgets/live_ticker_bar.dart || true
+          [ -f mosque_selector_card.dart ] && mv mosque_selector_card.dart lib/widgets/mosque_selector_card.dart || true
+          if [ ! -d android ]; then
+            flutter create --platforms=android --org com.almiftah.time --project-name al_miftah_time .
+          fi
+          mkdir -p android/app/src/main/res/layout android/app/src/main/res/xml android/app/src/main/kotlin/com/almiftah/time
+          [ -f al_miftah_widget.xml ] && mv al_miftah_widget.xml android/app/src/main/res/layout/al_miftah_widget.xml || true
+          [ -f al_miftah_widget_info.xml ] && mv al_miftah_widget_info.xml android/app/src/main/res/xml/al_miftah_widget_info.xml || true
+          [ -f AlMiftahWidgetProvider.kt ] && mv AlMiftahWidgetProvider.kt android/app/src/main/kotlin/com/almiftah/time/AlMiftahWidgetProvider.kt || true
+      - name: Fix Android SDK 35 & Gradle compatibility
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          root_gradle = Path("android/build.gradle")
+          if root_gradle.exists():
+              txt = root_gradle.read_text(encoding="utf-8")
+              txt = re.sub(r"com\.android\.tools\.build:gradle:[0-9.]+", "com.android.tools.build:gradle:8.3.2", txt)
+              txt = re.sub(r"ext\.kotlin_version\s*=\s*['\"][0-9.]+['\"]", "ext.kotlin_version = '1.9.24'", txt)
+              root_gradle.write_text(txt, encoding="utf-8")
+
+          wrapper = Path("android/gradle/wrapper/gradle-wrapper.properties")
+          if wrapper.exists():
+              txt = wrapper.read_text(encoding="utf-8")
+              txt = re.sub(r"gradle-[0-9.]+-(all|bin)\.zip", r"gradle-8.6-\1.zip", txt)
+              wrapper.write_text(txt, encoding="utf-8")
+
+          app_gradle = Path("android/app/build.gradle")
+          if app_gradle.exists():
+              txt = app_gradle.read_text(encoding="utf-8")
+              txt = re.sub(r"compileSdk\s*=?\s*(flutter\.compileSdkVersion|\d+)", "compileSdk = 35", txt)
+              txt = re.sub(r"targetSdk\s*=?\s*(flutter\.targetSdkVersion|\d+)", "targetSdk = 35", txt)
+              txt = re.sub(r"minSdk\s*=?\s*(flutter\.minSdkVersion|\d+)", "minSdk = 21", txt)
+              app_gradle.write_text(txt, encoding="utf-8")
+          EOF
+      - name: Ensure local.properties has flutter.sdk
+        run: |
+          FLUTTER_ROOT="$(which flutter | xargs dirname | xargs dirname)"
+          echo "FLUTTER_ROOT=$FLUTTER_ROOT"
+          mkdir -p android
+          cat > android/local.properties <<EOF
+          sdk.dir=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          flutter.sdk=$FLUTTER_ROOT
+          EOF
+      - name: Install dependencies
+        run: flutter pub get
+      - name: Patch geolocator_android & init.gradle
+        run: |
+          python3 - <<'EOF'
+          import glob, re
+          from pathlib import Path
+
+          for path_str in glob.glob(str(Path.home() / ".pub-cache/hosted/pub.dev/geolocator_android-*/android/build.gradle")):
+              p = Path(path_str)
+              txt = p.read_text(encoding="utf-8")
+              txt = txt.replace("flutter.compileSdkVersion", "35")
+              txt = txt.replace("flutter.targetSdkVersion", "35")
+              txt = txt.replace("flutter.minSdkVersion", "21")
+              txt = txt.replace("compileSdkVersion flutter", "compileSdkVersion 35")
+              txt = re.sub(r"\bflutter\.compileSdkVersion\b", "35", txt)
+              txt = re.sub(r"\bflutter\.targetSdkVersion\b", "35", txt)
+              txt = re.sub(r"\bflutter\.minSdkVersion\b", "21", txt)
+              p.write_text(txt, encoding="utf-8")
+              print("Patched:", p)
+              lines = txt.splitlines()
+              for i in range(max(0, 24), min(len(lines), 35)):
+                  print(f"{i+1}: {lines[i]}")
+
+          init_script = Path.home() / ".gradle/init.d/flutter_ext.gradle"
+          init_script.parent.mkdir(parents=True, exist_ok=True)
+          init_script.write_text("""
+          gradle.beforeProject { project ->
+              if (!project.ext.has('flutter')) {
+                  project.ext.set('flutter', [
+                      compileSdkVersion: 35,
+                      targetSdkVersion: 35,
+                      minSdkVersion: 21,
+                      ndkVersion: "25.1.8937393"
+                  ])
+              }
+          }
+          gradle.afterProject { project, state ->
+              if (project.plugins.hasPlugin('com.android.library') || project.plugins.hasPlugin('com.android.application')) {
+                  def androidExt = project.extensions.findByName('android')
+                  if (androidExt != null && !androidExt.ext.has('flutter')) {
+                      androidExt.ext.set('flutter', [
+                          compileSdkVersion: 35,
+                          targetSdkVersion: 35,
+                          minSdkVersion: 21
+                      ])
+                  }
+              }
+          }
+          """, encoding="utf-8")
+          EOF
+      - name: Build Release APK
+        run: flutter build apk --release
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: al-miftah-time-v2-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
